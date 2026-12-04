@@ -283,23 +283,7 @@ func (s *webrtcServerStream) processMessage(msg *webrtcpb.RequestMessage) {
 		if !eop {
 			return
 		}
-		s.webrtcBaseStream.mu.Lock()
-		if s.recvClosed.Load() {
-			s.webrtcBaseStream.mu.Unlock()
-			return
-		}
-		msgCh := s.msgCh
-		s.webrtcBaseStream.activeSenders.Add(1)
-		s.webrtcBaseStream.mu.Unlock()
-
-		func() {
-			defer s.webrtcBaseStream.activeSenders.Done()
-			select {
-			case msgCh <- data:
-			case <-s.ctx.Done():
-				return
-			}
-		}()
+		s.webrtcBaseStream.deliver(data)
 	}
 	if msg.GetEos() {
 		s.CloseRecv()
