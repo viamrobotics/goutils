@@ -4,12 +4,14 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/edaniels/golog"
 	"go.viam.com/test"
 	"google.golang.org/grpc/metadata"
 
 	"go.viam.com/utils"
+	echopb "go.viam.com/utils/proto/rpc/examples/echo/v1"
 	"go.viam.com/utils/testutils"
 )
 
@@ -50,4 +52,74 @@ func TestWebRTCServerStreamHeaderRace(t *testing.T) {
 		stream.SetHeader(metadata.New(map[string]string{"hello": "world"}))
 	}()
 	wg.Wait()
+}
+
+// recvOnceEchoServer's EchoBiDi reads one message, waits until released, then
+// returns, leaving any further client messages unread.
+type recvOnceEchoServer struct {
+	echopb.UnimplementedEchoServiceServer
+	release chan struct{}
+}
+
+func (srv *recvOnceEchoServer) Echo(_ context.Context, req *echopb.EchoRequest) (*echopb.EchoResponse, error) {
+	return &echopb.EchoResponse{Message: req.GetMessage()}, nil
+}
+
+func (srv *recvOnceEchoServer) EchoBiDi(server echopb.EchoService_EchoBiDiServer) error {
+	_, err := server.Recv()
+	<-srv.release
+	return err
+}
+
+// A bidi handler that returns while the client is still sending used to deadlock
+// closeRecv against the data channel's single reader, wedging every later RPC on
+// the connection.
+func TestWebRTCServerStreamHandlerReturnsWhileClientSends(t *testing.T) {
+	testutils.SkipUnlessInternet(t)
+	logger := golog.NewTestLogger(t)
+	pc1, pc2, dc1, dc2 := setupWebRTCPeers(t)
+	defer utils.UncheckedErrorFunc(pc1.GracefulClose)
+	defer utils.UncheckedErrorFunc(pc2.GracefulClose)
+
+	clientCh := newWebRTCClientChannel(pc1, dc1, nil, utils.Sublogger(logger, "client"), nil, nil)
+	defer func() {
+		test.That(t, clientCh.Close(), test.ShouldBeNil)
+	}()
+
+	server := newWebRTCServer(logger)
+	defer server.Stop()
+	release := make(chan struct{})
+	// Runs before server.Stop (LIFO), so an early abort can't leave the handler blocked.
+	releaseHandler := sync.OnceFunc(func() { close(release) })
+	defer releaseHandler()
+	server.RegisterService(&echopb.EchoService_ServiceDesc, &recvOnceEchoServer{release: release})
+
+	serverCh := newWebRTCServerChannel(server, pc2, dc2, []string{"one", "two"}, "", nil, false, logger)
+	defer serverCh.Close()
+
+	<-clientCh.Ready()
+	<-serverCh.Ready()
+
+	client := echopb.NewEchoServiceClient(clientCh)
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	bidi, err := client.EchoBiDi(streamCtx)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, bidi.Send(&echopb.EchoBiDiRequest{Message: "first"}), test.ShouldBeNil)
+	// Keep sending without waiting, like a client streaming at a fixed rate. Sends
+	// after the server's trailers arrive may fail; that is fine.
+	for i := 0; i < 50; i++ {
+		bidi.Send(&echopb.EchoBiDiRequest{Message: "more"})
+	}
+	// Let the extra messages reach the server's reader while the handler is still alive.
+	time.Sleep(100 * time.Millisecond)
+	releaseHandler()
+
+	// A unary call on the same connection must still be served.
+	unaryCtx, unaryCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer unaryCancel()
+	resp, err := client.Echo(unaryCtx, &echopb.EchoRequest{Message: "still alive"})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, resp.GetMessage(), test.ShouldEqual, "still alive")
 }
