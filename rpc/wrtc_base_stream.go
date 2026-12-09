@@ -17,11 +17,14 @@ import (
 )
 
 type webrtcBaseStream struct {
-	mu            sync.RWMutex
-	ctx           context.Context
-	cancel        context.CancelFunc
-	stream        *webrtcpb.Stream
-	msgCh         chan []byte
+	mu     sync.RWMutex
+	ctx    context.Context
+	cancel context.CancelFunc
+	stream *webrtcpb.Stream
+	msgCh  chan []byte
+	// recvClosing is closed when receiving closes, so a sender blocked on a
+	// send to msgCh drops its message and closeRecv's wait can finish.
+	recvClosing   chan struct{}
 	onDone        func(id uint64)
 	err           error
 	recvClosed    atomic.Bool
@@ -50,6 +53,7 @@ func newWebRTCBaseStream(
 		logger: logger,
 	}
 	bs.msgCh = make(chan []byte, 1)
+	bs.recvClosing = make(chan struct{})
 	return &bs
 }
 
@@ -136,8 +140,33 @@ func (s *webrtcBaseStream) closeRecv() {
 	if !s.recvClosed.CompareAndSwap(false, true) {
 		return
 	}
+	close(s.recvClosing)
 	s.activeSenders.Wait()
 	close(s.msgCh)
+}
+
+// deliver hands a complete message to RecvMsg, or drops it if receiving has
+// closed. It runs on the channel's single reader goroutine. Dropping is safe
+// because closeRecv only races a blocked deliver when called from another
+// goroutine, and every such caller ends the stream; trailers and EOS run on the
+// reader goroutine, so data delivered before them is never dropped.
+//
+// Must _not_ be holding the `webrtcBaseStream.mu` mutex.
+func (s *webrtcBaseStream) deliver(data []byte) {
+	s.mu.Lock()
+	if s.recvClosed.Load() {
+		s.mu.Unlock()
+		return
+	}
+	s.activeSenders.Add(1)
+	s.mu.Unlock()
+	defer s.activeSenders.Done()
+
+	select {
+	case s.msgCh <- data:
+	case <-s.recvClosing:
+	case <-s.ctx.Done():
+	}
 }
 
 // Must be called with the `webrtcBaseStream.mu` mutex held.
