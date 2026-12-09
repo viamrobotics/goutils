@@ -23,7 +23,7 @@ type webrtcBaseStream struct {
 	stream *webrtcpb.Stream
 	msgCh  chan []byte
 	// recvClosing is closed when receiving closes, so a sender blocked on a
-	// full msgCh drops its message and closeRecv's wait can finish.
+	// send to msgCh drops its message and closeRecv's wait can finish.
 	recvClosing   chan struct{}
 	onDone        func(id uint64)
 	err           error
