@@ -473,9 +473,12 @@ func ConfigureForRenegotiation(
 				// Negotiation cannot occur over the negotiation channel until after the channel is
 				// in operation. Pion only raises this callback once per negotiation, so remember
 				// requests that arrive while the channel is opening and replay them in
-				// `negotiationChannel.OnOpen`. Requests raised before a local description was ever
-				// negotiated are satisfied by our signaling and answering machinery establishing
-				// the connection.
+				// `negotiationChannel.OnOpen`.
+				//
+				// A nil CurrentLocalDescription means the connection has not finished its initial
+				// handshake and this firing is just setup noise, so drop it. Pion re-fires once the
+				// handshake completes and that firing, with a local description set, is the one we
+				// remember.
 				if peerConn.CurrentLocalDescription() != nil {
 					negotiationPending = true
 				}

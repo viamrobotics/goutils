@@ -163,8 +163,8 @@ func TestRenegotiationBeforeNegotiationChannelOpens(t *testing.T) {
 
 	signalPair(t, client, server)
 
-	// Only the client's negotiation channel is waited on. Waiting on the server's would hide the
-	// behavior under test: its negotiation request was raised before that channel could open.
+	// Barrier until the connection is established. Wait on the client's channel, not the server's,
+	// to keep the test's timing independent of the server negotiation it is exercising.
 	<-clientNegChannelOpened
 
 	for start := time.Now(); time.Since(start) < 10*time.Second; {
