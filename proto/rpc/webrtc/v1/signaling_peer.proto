@@ -42,6 +42,10 @@ message SendOfferInitRequest {
 	string caller_auth_entity = 4;
 	map<string, string> caller_auth_metadata = 5;
 	bool must_auth_caller = 6;
+	// caller_sdk_type and caller_organization_id label the metrics the instance
+	// holding the offer records for it.
+	string caller_sdk_type = 7;
+	string caller_organization_id = 8;
 }
 
 message SendOfferInitResponse {

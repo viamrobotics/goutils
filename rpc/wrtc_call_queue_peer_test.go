@@ -13,8 +13,10 @@ import (
 	"github.com/viamrobotics/webrtc/v3"
 	"go.viam.com/test"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	"go.viam.com/utils"
+	"go.viam.com/utils/perf/statz/statztest"
 	echopb "go.viam.com/utils/proto/rpc/examples/echo/v1"
 	webrtcpb "go.viam.com/utils/proto/rpc/webrtc/v1"
 	echoserver "go.viam.com/utils/rpc/examples/echo/server"
@@ -322,4 +324,81 @@ func TestWebRTCSignalingAcrossPeerQueues(t *testing.T) {
 		test.That(t, resp.GetMessage(), test.ShouldEqual, "hello")
 		test.That(t, conn.Close(), test.ShouldBeNil)
 	}
+}
+
+func TestPeerWebRTCCallQueueRecordsConnectionMetrics(t *testing.T) {
+	attempts := statztest.NewCounterRecorder("signaling/connection_establishment_attempts")
+	failures := statztest.NewCounterRecorder("signaling/connection_establishment_failures")
+	expectedFailures := statztest.NewCounterRecorder("signaling/connection_establishment_expected_failures")
+	durations := statztest.NewDistributionRecorder("signaling/call_exchange_duration")
+
+	cluster, teardown := newPeerQueueCluster(t, 3, nil)
+	defer teardown()
+	callerQueue, answererQueue, otherQueue := cluster.queues[0], cluster.queues[1], cluster.queues[2]
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// A caller label unique to this test keeps its counts apart from other tests' in the
+	// process-wide metrics.
+	org := "org-" + t.Name()
+	callerCtx := metadata.NewIncomingContext(ctx, metadata.Pairs(CookieMetadataField, "session-id=abc; org="+org))
+	labels := []string{"sdk_type", "unknown", "organization_id", org}
+
+	const host = "robot-host"
+	offer := func() (string, WebRTCCallOfferExchange) {
+		exchanges := make(chan WebRTCCallOfferExchange, 1)
+		go func() {
+			exchange, err := answererQueue.RecvOffer(ctx, []string{host})
+			test.That(t, err, test.ShouldBeNil)
+			exchanges <- exchange
+		}()
+		waitForAnswererOnline(ctx, t, []string{host}, answererQueue)
+		offerUUID, answers, answersDone, _, err := callerQueue.SendOfferInit(callerCtx, host, "hello", false, "", nil, false)
+		test.That(t, err, test.ShouldBeNil)
+		go func() {
+			for {
+				select {
+				case <-answers:
+				case <-answersDone:
+					return
+				}
+			}
+		}()
+		return offerUUID, <-exchanges
+	}
+
+	t.Run("an exchange both sides finish", func(t *testing.T) {
+		offerUUID, exchange := offer()
+		test.That(t, exchange.AnswererDone(ctx), test.ShouldBeNil)
+		test.That(t, otherQueue.SendOfferDone(ctx, host, offerUUID), test.ShouldBeNil)
+		test.That(t, attempts.Value(labels...), test.ShouldEqual, 1)
+		test.That(t, durations.Value(append(labels, "result", exchangeFinished)...).Count, test.ShouldEqual, 1)
+	})
+
+	t.Run("an exchange the caller fails from another instance", func(t *testing.T) {
+		offerUUID, exchange := offer()
+		test.That(t, otherQueue.SendOfferError(ctx, host, offerUUID, context.DeadlineExceeded), test.ShouldBeNil)
+		test.That(t, exchange.AnswererDone(ctx), test.ShouldBeNil)
+		test.That(t, failures.Value(append(labels, "reason", "caller_timeout")...), test.ShouldEqual, 1)
+		test.That(t, durations.Value(append(labels, "result", exchangeFailed)...).Count, test.ShouldEqual, 1)
+		test.That(t, durations.Value(append(labels, "result", exchangeFinished)...).Count, test.ShouldEqual, 1)
+	})
+
+	t.Run("an exchange the answerer cancels", func(t *testing.T) {
+		_, exchange := offer()
+		test.That(t, exchange.AnswererRespond(ctx, WebRTCCallAnswer{Err: context.Canceled}), test.ShouldBeNil)
+		test.That(t, exchange.AnswererDone(ctx), test.ShouldBeNil)
+		test.That(t, expectedFailures.Value(
+			append(labels, "reason", "answerer_cancel", "online_recently", "true")...), test.ShouldEqual, 1)
+	})
+
+	t.Run("an offer to an offline host", func(t *testing.T) {
+		offerUUID, answers, _, _, err := callerQueue.SendOfferInit(callerCtx, "offline-host", "hello", false, "", nil, false)
+		test.That(t, err, test.ShouldBeError, ErrHostOffline)
+		test.That(t, offerUUID, test.ShouldBeEmpty)
+		test.That(t, answers, test.ShouldBeNil)
+		test.That(t, expectedFailures.Value(
+			append(labels, "reason", "answerers_offline", "online_recently", "unknown")...), test.ShouldEqual, 1)
+		test.That(t, attempts.Value(labels...), test.ShouldEqual, 4)
+	})
 }

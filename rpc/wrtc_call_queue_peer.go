@@ -69,6 +69,7 @@ type PeerWebRTCCallQueue struct {
 
 	mu                 sync.Mutex
 	hostLoads          map[string]hostLoad
+	exchangeOutcomes   map[string]*callExchangeOutcome
 	peers              map[string]*signalingPeer
 	peersLastRefreshed time.Time
 }
@@ -113,6 +114,7 @@ func NewPeerWebRTCCallQueue(config PeerWebRTCCallQueueConfig, logger utils.ZapCo
 		logger:             logger,
 		local:              NewMemoryWebRTCCallQueue(logger),
 		hostLoads:          map[string]hostLoad{},
+		exchangeOutcomes:   map[string]*callExchangeOutcome{},
 		peers:              map[string]*signalingPeer{},
 	}
 	queue.workers = utils.NewBackgroundStoppableWorkers(
@@ -261,16 +263,35 @@ func (queue *PeerWebRTCCallQueue) SendOfferInit(
 	callerAuthMetadata map[string]string,
 	mustAuthCaller bool,
 ) (string, <-chan WebRTCCallAnswer, <-chan struct{}, func(), error) {
-	req := &webrtcpb.SendOfferInitRequest{
-		Host:               host,
-		Sdp:                sdp,
-		DisableTrickle:     disableTrickle,
-		CallerAuthEntity:   callerAuthEntity,
-		CallerAuthMetadata: callerAuthMetadata,
-		MustAuthCaller:     mustAuthCaller,
+	labels, sdkTypeRaw := callMetricLabelsFromCtx(ctx)
+	if sdkTypeRaw != "" {
+		queue.logger.Infow("unclassified client SDK", "host", host, "sdk_type_raw", sdkTypeRaw)
 	}
+	connectionEstablishmentAttempts.Inc(labels.sdkType, labels.organizationID)
 
-	holder, online := queue.findAnswererHolder(ctx, host)
+	uuid, respCh, respDone, cancel, err := queue.placeOffer(ctx, &webrtcpb.SendOfferInitRequest{
+		Host:                 host,
+		Sdp:                  sdp,
+		DisableTrickle:       disableTrickle,
+		CallerAuthEntity:     callerAuthEntity,
+		CallerAuthMetadata:   callerAuthMetadata,
+		MustAuthCaller:       mustAuthCaller,
+		CallerSdkType:        labels.sdkType,
+		CallerOrganizationId: labels.organizationID,
+	})
+	if err != nil {
+		// This queue does not track whether a host was online recently.
+		connectionEstablishmentExpectedFailures.Inc(
+			labels.sdkType, labels.organizationID, expectedFailureReason(err), "unknown")
+		return "", nil, nil, nil, err
+	}
+	return uuid, respCh, respDone, cancel, nil
+}
+
+func (queue *PeerWebRTCCallQueue) placeOffer(ctx context.Context, req *webrtcpb.SendOfferInitRequest) (
+	string, <-chan WebRTCCallAnswer, <-chan struct{}, func(), error,
+) {
+	holder, online := queue.findAnswererHolder(ctx, req.GetHost())
 	if !online {
 		select {
 		case <-time.After(offlineHostRetryDelay):
@@ -385,6 +406,20 @@ func (queue *PeerWebRTCCallQueue) offerLocally(ctx context.Context, req *webrtcp
 		<-respDone
 		releaseCaller()
 	})
+
+	queue.mu.Lock()
+	queue.exchangeOutcomes[localUUID] = &callExchangeOutcome{
+		labels:    callMetricLabels{sdkType: req.GetCallerSdkType(), organizationID: req.GetCallerOrganizationId()},
+		startedAt: time.Now(),
+	}
+	queue.mu.Unlock()
+	// The caller may still report done or an error after the answerer is done, up until the
+	// offer's deadline.
+	time.AfterFunc(getDefaultOfferDeadline(), func() {
+		queue.mu.Lock()
+		defer queue.mu.Unlock()
+		delete(queue.exchangeOutcomes, localUUID)
+	})
 	return localUUID, respCh, respDone, cancel, nil
 }
 
@@ -469,15 +504,27 @@ func callAnswerToPeer(answer WebRTCCallAnswer) *webrtcpb.SendOfferInitResponse {
 	}
 }
 
-// errorFromPeerStatus keeps the status code of an error that had one before it crossed
-// instances and otherwise restores the plain error.
+// errorFromPeerStatus restores an error that crossed instances as a status so that it
+// reads, matches context errors and carries its status code as it did where it was raised.
 func errorFromPeerStatus(statusProto *spb.Status) error {
 	st := status.FromProto(statusProto)
 	if st.Code() == codes.Unknown {
 		return errors.New(st.Message())
 	}
-	return st.Err()
+	return &peerRelayedError{status: st, cause: map[codes.Code]error{
+		codes.DeadlineExceeded: context.DeadlineExceeded,
+		codes.Canceled:         context.Canceled,
+	}[st.Code()]}
 }
+
+type peerRelayedError struct {
+	status *status.Status
+	cause  error
+}
+
+func (e *peerRelayedError) Error() string              { return e.status.Message() }
+func (e *peerRelayedError) GRPCStatus() *status.Status { return e.status }
+func (e *peerRelayedError) Unwrap() error              { return e.cause }
 
 // SendOfferUpdate updates the offer associated with the given UUID with a newly discovered
 // ICE candidate.
@@ -538,14 +585,38 @@ func (queue *PeerWebRTCCallQueue) peerByToken(token string) *signalingPeer {
 	return queue.peers[token]
 }
 
+func (queue *PeerWebRTCCallQueue) exchangeOutcome(localUUID string) *callExchangeOutcome {
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	return queue.exchangeOutcomes[localUUID]
+}
+
 func (queue *PeerWebRTCCallQueue) updateLocalOffer(ctx context.Context, req *webrtcpb.SendOfferUpdateRequest) error {
 	switch update := req.GetUpdate().(type) {
 	case *webrtcpb.SendOfferUpdateRequest_Candidate:
 		return queue.local.SendOfferUpdate(ctx, req.GetHost(), req.GetUuid(), iceCandidateFromProto(update.Candidate))
 	case *webrtcpb.SendOfferUpdateRequest_Done:
-		return queue.local.SendOfferDone(ctx, req.GetHost(), req.GetUuid())
+		if err := queue.local.SendOfferDone(ctx, req.GetHost(), req.GetUuid()); err != nil {
+			return err
+		}
+		if outcome := queue.exchangeOutcome(req.GetUuid()); outcome != nil {
+			outcome.sideDone(&outcome.callerDone)
+		}
+		return nil
 	case *webrtcpb.SendOfferUpdateRequest_Error:
-		return queue.local.SendOfferError(ctx, req.GetHost(), req.GetUuid(), errorFromPeerStatus(update.Error))
+		callerErr := errorFromPeerStatus(update.Error)
+		if err := queue.local.SendOfferError(ctx, req.GetHost(), req.GetUuid(), callerErr); err != nil {
+			return err
+		}
+		if outcome := queue.exchangeOutcome(req.GetUuid()); outcome != nil {
+			reason, known := callerFailureReason(callerErr)
+			if !known && reason == "caller_other" {
+				// NetCode uses this log to help catch new types of signaling exchange errors.
+				queue.logger.Warnw("unknown candidate exchange error on caller side", "err", callerErr)
+			}
+			outcome.fail(reason)
+		}
+		return nil
 	default:
 		return status.Errorf(codes.InvalidArgument, "unexpected offer update %T", update)
 	}
@@ -574,6 +645,8 @@ func (queue *PeerWebRTCCallQueue) RecvOffer(ctx context.Context, hosts []string)
 	return &peerWebRTCCallOfferExchange{
 		WebRTCCallOfferExchange: exchange,
 		uuid:                    queue.ownedOfferUUID(exchange.UUID()),
+		outcome:                 queue.exchangeOutcome(exchange.UUID()),
+		logger:                  queue.logger,
 		releaseAnswerer: sync.OnceFunc(func() {
 			queue.adjustHostLoads(hosts, func(load *hostLoad) { load.exchangingAnswerers-- })
 		}),
@@ -596,8 +669,26 @@ func (queue *PeerWebRTCCallQueue) Close() error {
 
 type peerWebRTCCallOfferExchange struct {
 	WebRTCCallOfferExchange
-	uuid            string
+	uuid string
+	// outcome is nil for an offer taken after its deadline.
+	outcome         *callExchangeOutcome
 	releaseAnswerer func()
+	logger          utils.ZapCompatibleLogger
+}
+
+func (exchange *peerWebRTCCallOfferExchange) AnswererRespond(ctx context.Context, ans WebRTCCallAnswer) error {
+	if err := exchange.WebRTCCallOfferExchange.AnswererRespond(ctx, ans); err != nil {
+		return err
+	}
+	if ans.Err != nil && exchange.outcome != nil {
+		reason, known := answererFailureReason(ans.Err)
+		if !known {
+			// NetCode uses this log to help catch new types of signaling exchange errors.
+			exchange.logger.Warnw("unknown candidate exchange error on answerer side", "err", ans.Err)
+		}
+		exchange.outcome.fail(reason)
+	}
+	return nil
 }
 
 func (exchange *peerWebRTCCallOfferExchange) UUID() string {
@@ -606,6 +697,9 @@ func (exchange *peerWebRTCCallOfferExchange) UUID() string {
 
 func (exchange *peerWebRTCCallOfferExchange) AnswererDone(ctx context.Context) error {
 	defer exchange.releaseAnswerer()
+	if exchange.outcome != nil {
+		exchange.outcome.sideDone(&exchange.outcome.answererDone)
+	}
 	return exchange.WebRTCCallOfferExchange.AnswererDone(ctx)
 }
 
