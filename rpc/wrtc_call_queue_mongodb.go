@@ -3,7 +3,6 @@ package rpc
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,7 +17,6 @@ import (
 	"go.opencensus.io/trace"
 	"go.uber.org/multierr"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"go.viam.com/utils"
@@ -1151,12 +1149,7 @@ func (queue *mongoDBWebRTCCallQueue) incrementConnectionEstablishmentExpectedFai
 	// connected to an operator, b. >= 50 callers waiting for same machine, c. some other
 	// error (internal error from MDB query, e.g.). We can tell from the passed in error.
 
-	reason := "other"
-	if errors.Is(err, ErrHostOffline) {
-		reason = "answerers_offline"
-	} else if errors.Is(err, errTooManyConns) {
-		reason = "too_many_callers"
-	}
+	reason := expectedFailureReason(err)
 
 	// Check if the machine _has_ been online within the last 10s.
 	onlineRecently := "unknown"
@@ -1191,40 +1184,17 @@ func (queue *mongoDBWebRTCCallQueue) SendOfferInit(
 	ctx, span := trace.StartSpan(ctx, "CallQueue::SendOfferInit")
 	defer span.End()
 
-	sdkType, organizationID := "unknown", "unknown"
-	sdkInfo := SDKInfoFromCtx(ctx)
-	if label := sdkInfo.Label(); label != "" {
-		sdkType = label
-	}
-
-	if md, exists := metadata.FromIncomingContext(ctx); exists {
-		// TODO(RSDK-11875): Use an actual database (or, likely, cache) lookup to determine
-		// the organization ID for this host based on its DNS name.
-		//
-		// Hackily guess the organization ID based on the "org" in the "cookie" field (only
-		// present for the TypeScript SDK).
-		if cookieMD, exists := md[CookieMetadataField]; exists && len(cookieMD) > 0 {
-			// The "cookie" field usually has the following structure:
-			// 	"session-id=[uuid]; org=[uuid]"
-			// Bail if that structure is not found.
-			for _, cookieField := range strings.Split(cookieMD[0], ";") {
-				cookieField = strings.TrimSpace(cookieField)
-				if strings.HasPrefix(cookieField, "org=") {
-					organizationID = strings.TrimPrefix(cookieField, "org=")
-					break
-				}
-			}
-		}
-	}
+	labels, sdkTypeRaw := callMetricLabelsFromCtx(ctx)
+	sdkType, organizationID := labels.sdkType, labels.organizationID
 	span.AddAttributes(
 		trace.StringAttribute("sdk_type", sdkType),
 		trace.StringAttribute("organization_id", organizationID),
 	)
 	// Only set when the client reported something we could not fully classify, which is how a
 	// new SDK or embedder gets noticed. Never used as a metric label.
-	if sdkInfo.Raw != "" {
-		span.AddAttributes(trace.StringAttribute("sdk_type_raw", sdkInfo.Raw))
-		queue.logger.Infow("unclassified client SDK", "host", host, "sdk_type_raw", sdkInfo.Raw)
+	if sdkTypeRaw != "" {
+		span.AddAttributes(trace.StringAttribute("sdk_type_raw", sdkTypeRaw))
+		queue.logger.Infow("unclassified client SDK", "host", host, "sdk_type_raw", sdkTypeRaw)
 	}
 
 	// An offer initialization (after verifying the host queue size), indicates an attempted
@@ -1430,52 +1400,20 @@ func (queue *mongoDBWebRTCCallQueue) SendOfferError(ctx context.Context, host, u
 	// appropriate labels if we are setting a `caller_error` and the `answerer_error` has
 	// not already been set.
 	if updatedMDBWebRTCCall.AnswererError == "" {
-		reason := "caller_other"
-		switch {
-		case strings.HasPrefix(err.Error(), "error from answerer"):
-			// SendOfferError may actually be reporting an error from the answerer's side.
-			// Hypothetically, we _should_ be setting answerer_error and not caller_error on the
-			// MDB document here, but this distinction really only matters for NetCode metrics
-			// right now.
-			reason = "answerer_other"
-			switch {
-			case errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "DeadlineExceeded"):
-				// Answerer timeouts may not actually be (or wrap) context.DeadlineExceeded.
-				// Check for both the actual error and an expected substring. See RSDK-13058.
-				reason = "answerer_timeout"
-			case errors.Is(err, context.Canceled):
-				reason = "answerer_cancel"
-			}
-		case errors.Is(err, context.DeadlineExceeded):
-			reason = "caller_timeout"
-		case errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "client channel is closed"):
-			// Both a context.Canceled or a "client channel is closed" error can indicate the
-			// caller canceled the exchange. See RSDK-13058.
-			reason = "caller_cancel"
-		default:
+		// SendOfferError may be reporting an error from the answerer's side. Hypothetically, we
+		// _should_ be setting answerer_error and not caller_error on the MDB document then, but
+		// this distinction really only matters for NetCode metrics right now.
+		reason, known := callerFailureReason(err)
+		if !known && reason == "caller_other" {
 			// NetCode uses this log to help catch new types of signaling exchange errors we
 			// were unaware of.
 			queue.logger.Warnw("unknown candidate exchange error on caller side", "err", err)
 		}
-		// The caller or answerer prematurely canceling the signaling exchange is an expected
-		// failure. Anything else is unexpected here.
-		if reason == "caller_cancel" || reason == "answerer_cancel" {
-			connectionEstablishmentExpectedFailures.Inc(
-				updatedMDBWebRTCCall.SDKType,
-				updatedMDBWebRTCCall.OrganizationID,
-				reason,
-				"true", /* assume answerer was online recently if we've gotten this far into a signaling exchange */
-			)
-		} else {
-			connectionEstablishmentFailures.Inc(
-				updatedMDBWebRTCCall.SDKType,
-				updatedMDBWebRTCCall.OrganizationID,
-				reason,
-			)
-		}
+		callMetricLabels{
+			sdkType:        updatedMDBWebRTCCall.SDKType,
+			organizationID: updatedMDBWebRTCCall.OrganizationID,
+		}.recordExchangeFailure(reason, updatedMDBWebRTCCall.StartedAt)
 		span.AddAttributes(trace.StringAttribute("failure", reason))
-		duration := float64(time.Since(updatedMDBWebRTCCall.StartedAt).Milliseconds())
-		callExchangeDuration.Observe(duration, updatedMDBWebRTCCall.SDKType, updatedMDBWebRTCCall.OrganizationID, exchangeFailed)
 	}
 
 	return nil
@@ -1961,38 +1899,17 @@ func (resp *mongoDBWebRTCCallOfferExchange) AnswererRespond(ctx context.Context,
 		// appropriate labels if we are setting an `answerer_error` and the `caller_error` has
 		// not already been set.
 		if updatedMDBWebRTCCall.CallerError == "" {
-			reason := "answerer_other"
-			switch {
-			case errors.Is(ans.Err, context.DeadlineExceeded) || strings.Contains(ans.Err.Error(), "DeadlineExceeded"):
-				// Answerer timeouts may not actually be (or wrap) context.DeadlineExceeded.
-				// Check for both the actual error and an expected substring. See RSDK-13058.
-				reason = "answerer_timeout"
-			case errors.Is(ans.Err, context.Canceled):
-				reason = "answerer_cancel"
-			default:
+			reason, known := answererFailureReason(ans.Err)
+			if !known {
 				// NetCode uses this log to help catch new types of signaling exchange errors we
 				// were unaware of.
 				resp.logger.Warnw("unknown candidate exchange error on answerer side", "err", ans.Err)
 			}
-			// The answerer prematurely canceling the signaling exchange is an expected failure.
-			// Anything else is unexpected here.
-			if reason == "answerer_cancel" {
-				connectionEstablishmentExpectedFailures.Inc(
-					updatedMDBWebRTCCall.SDKType,
-					updatedMDBWebRTCCall.OrganizationID,
-					reason,
-					"true", /* assume answerer was online recently if we've gotten this far into a signaling exchange */
-				)
-			} else {
-				connectionEstablishmentFailures.Inc(
-					updatedMDBWebRTCCall.SDKType,
-					updatedMDBWebRTCCall.OrganizationID,
-					reason,
-				)
-			}
+			callMetricLabels{
+				sdkType:        updatedMDBWebRTCCall.SDKType,
+				organizationID: updatedMDBWebRTCCall.OrganizationID,
+			}.recordExchangeFailure(reason, updatedMDBWebRTCCall.StartedAt)
 			span.AddAttributes(trace.StringAttribute("failure", reason))
-			duration := float64(time.Since(updatedMDBWebRTCCall.StartedAt).Milliseconds())
-			callExchangeDuration.Observe(duration, updatedMDBWebRTCCall.SDKType, updatedMDBWebRTCCall.OrganizationID, exchangeFailed)
 		}
 	}
 
