@@ -161,8 +161,8 @@ func serverCallFields(ctx context.Context, fullMethodString string) []any {
 		f = append(f, "grpc.request.deadline", d.UTC().Format(utils.ISO8601))
 	}
 
-	if spanCtx := oteltrace.SpanContextFromContext(ctx); spanCtx.HasTraceID() {
-		f = append(f, "trace_id", spanCtx.TraceID().String())
+	if spanCtx := oteltrace.SpanContextFromContext(ctx); spanCtx.IsValid() {
+		f = append(f, "trace_id", spanCtx.TraceID().String(), "span_id", spanCtx.SpanID().String())
 	}
 
 	service := path.Dir(fullMethodString)[1:]

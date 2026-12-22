@@ -15,13 +15,14 @@ func TestServerCallFieldsTraceID(t *testing.T) {
 
 	traceID, err := oteltrace.TraceIDFromHex("0af7651916cd43dd8448eb211c80319c")
 	test.That(t, err, test.ShouldBeNil)
-	// Unsampled, as the trace ID must reach logs even when the trace itself is never exported.
+	spanID := oteltrace.SpanID{1}
+	// Unsampled, as the IDs must reach logs even when the trace itself is never exported.
 	ctx := oteltrace.ContextWithSpanContext(context.Background(), oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
 		TraceID: traceID,
-		SpanID:  oteltrace.SpanID{1},
+		SpanID:  spanID,
 	}))
 
 	fields := serverCallFields(ctx, method)
-	test.That(t, fields[:2], test.ShouldResemble, []any{"trace_id", traceID.String()})
+	test.That(t, fields[:4], test.ShouldResemble, []any{"trace_id", traceID.String(), "span_id", spanID.String()})
 	test.That(t, fields, test.ShouldContain, "Echo")
 }
