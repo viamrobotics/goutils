@@ -11,6 +11,7 @@ import (
 	grpc_logging "github.com/grpc-ecosystem/go-grpc-middleware/logging"
 	"github.com/pkg/errors"
 	"go.opencensus.io/trace"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -158,6 +159,10 @@ func serverCallFields(ctx context.Context, fullMethodString string) []any {
 	var f []any
 	if d, ok := ctx.Deadline(); ok {
 		f = append(f, "grpc.request.deadline", d.UTC().Format(utils.ISO8601))
+	}
+
+	if spanCtx := oteltrace.SpanContextFromContext(ctx); spanCtx.IsValid() {
+		f = append(f, "trace_id", spanCtx.TraceID().String(), "span_id", spanCtx.SpanID().String())
 	}
 
 	service := path.Dir(fullMethodString)[1:]
