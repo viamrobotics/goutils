@@ -2,8 +2,6 @@ module go.viam.com/utils
 
 go 1.26.10
 
-toolchain go1.26.12
-
 require (
 	cloud.google.com/go/compute/metadata v0.9.0
 	cloud.google.com/go/iam v1.5.3
