@@ -83,6 +83,19 @@ func (p *managedProcess) sysProcAttr() (*syscall.SysProcAttr, error) {
 			return nil, err
 		}
 		attrs.Credential.Gid = uint32(val)
+		// Without Groups, Go clears the supplementary groups, and with them access granted through groups
+		// such as video or dialout.
+		groupIDs, err := user.GroupIds()
+		if err != nil {
+			return nil, err
+		}
+		for _, groupID := range groupIDs {
+			val, err = strconv.ParseUint(groupID, 10, 32)
+			if err != nil {
+				return nil, err
+			}
+			attrs.Credential.Groups = append(attrs.Credential.Groups, uint32(val))
+		}
 	}
 	return attrs, nil
 }
