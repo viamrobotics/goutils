@@ -34,6 +34,10 @@ type serverOptions struct {
 	// unauthenticated determines if requests should be authenticated.
 	unauthenticated bool
 
+	// grpcWebOriginFunc decides which browser origins may make gRPC-Web requests. When nil,
+	// NewServer picks a default based on whether the server is authenticated.
+	grpcWebOriginFunc func(origin string) bool
+
 	// allowUnauthenticatedHealthCheck allows the server to have an unauthenticated healthcheck endpoint
 	allowUnauthenticatedHealthCheck bool
 
@@ -243,6 +247,23 @@ func WithInstanceNames(names ...string) ServerOption {
 func WithUnauthenticated() ServerOption {
 	return newFuncServerOption(func(o *serverOptions) error {
 		o.unauthenticated = true
+		return nil
+	})
+}
+
+// WithGRPCWebOriginFunc returns a ServerOption which sets the function deciding whether a
+// browser origin (the value of the HTTP Origin header) may make gRPC-Web requests. Requests
+// from origins it rejects are refused, and such origins are not granted CORS access.
+//
+// Without this option, a server using WithUnauthenticated only accepts loopback origins (see
+// IsLoopbackOrigin), since nothing else stops an arbitrary web page from calling it; any
+// other server accepts every origin and relies on its authentication.
+func WithGRPCWebOriginFunc(originFunc func(origin string) bool) ServerOption {
+	return newFuncServerOption(func(o *serverOptions) error {
+		if originFunc == nil {
+			return errors.New("gRPC-Web origin func must not be nil")
+		}
+		o.grpcWebOriginFunc = originFunc
 		return nil
 	})
 }
