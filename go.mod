@@ -30,8 +30,8 @@ require (
 	github.com/pkg/errors v0.9.1
 	github.com/rs/cors v1.11.1
 	github.com/samber/lo v1.51.0
-	github.com/viamrobotics/ice/v2 v2.3.40
-	github.com/viamrobotics/webrtc/v3 v3.99.17
+	github.com/viamrobotics/ice/v2 v2.3.42
+	github.com/viamrobotics/webrtc/v3 v3.99.18
 	github.com/viamrobotics/zeroconf v1.1.0
 	github.com/zitadel/oidc/v3 v3.47.0
 	go.mongodb.org/mongo-driver v1.17.7
@@ -124,7 +124,6 @@ require (
 	github.com/muhlemmer/gu v0.3.1 // indirect
 	github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f // indirect
 	github.com/pion/datachannel v1.6.3 // indirect
-	github.com/pion/dtls/v2 v2.2.12 // indirect
 	github.com/pion/randutil v0.1.0 // indirect
 	github.com/pion/rtcp v1.2.19 // indirect
 	github.com/pion/rtp v1.10.5 // indirect
@@ -137,6 +136,7 @@ require (
 	github.com/srikrsna/protoc-gen-gotag v0.6.2 // indirect
 	github.com/stretchr/testify v1.12.1 // indirect
 	github.com/uber/jaeger-client-go v2.25.0+incompatible // indirect
+	github.com/viamrobotics/dtls/v2 v2.2.13 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
 	github.com/xdg-go/pbkdf2 v1.0.0 // indirect
 	github.com/xdg-go/scram v1.1.2 // indirect
@@ -160,3 +160,5 @@ require (
 	google.golang.org/genproto v0.0.0-20260128011058-8636f8732409 // indirect
 	nhooyr.io/websocket v1.8.7 // indirect
 )
+
+replace github.com/pion/stun => github.com/viamrobotics/stun v0.6.2-viam.2
