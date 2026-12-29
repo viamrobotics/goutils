@@ -1297,6 +1297,58 @@ func TestDialMulticastDNS(t *testing.T) {
 		test.That(t, gStatus.Code(), test.ShouldEqual, codes.Unauthenticated)
 		test.That(t, conn.Close(), test.ShouldBeNil)
 
+		// Dial to get a valid token.
+		var validToken string
+		conn, err = Dial(
+			context.Background(),
+			rpcServer.InstanceNames()[0],
+			logger,
+			WithInsecure(),
+			WithDialDebug(),
+			WithCredentials(Credentials{Type: "fake"}),
+			WithAccessTokenHandler(func(token string) { validToken = token }),
+		)
+		test.That(t, err, test.ShouldBeNil)
+		client = pb.NewEchoServiceClient(conn)
+		_, err = client.Echo(context.Background(), &pb.EchoRequest{Message: "hello"})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, conn.Close(), test.ShouldBeNil)
+		test.That(t, validToken, test.ShouldNotBeBlank)
+
+		// Dial with valid token; should work.
+		conn, err = Dial(
+			context.Background(),
+			rpcServer.InstanceNames()[0],
+			logger,
+			WithInsecure(),
+			WithDialDebug(),
+			WithStaticAuthenticationMaterial(validToken),
+		)
+		test.That(t, err, test.ShouldBeNil)
+		client = pb.NewEchoServiceClient(conn)
+		_, err = client.Echo(context.Background(), &pb.EchoRequest{Message: "hello"})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, conn.Close(), test.ShouldBeNil)
+
+		// Dial with valid token and RemoveAuthCredentials: true; should fail.
+		conn, err = Dial(
+			context.Background(),
+			rpcServer.InstanceNames()[0],
+			logger,
+			WithInsecure(),
+			WithDialDebug(),
+			WithStaticAuthenticationMaterial(validToken),
+			WithDialMulticastDNSOptions(DialMulticastDNSOptions{RemoveAuthCredentials: true}),
+		)
+		test.That(t, err, test.ShouldBeNil)
+		client = pb.NewEchoServiceClient(conn)
+		_, err = client.Echo(context.Background(), &pb.EchoRequest{Message: "hello"})
+		test.That(t, err, test.ShouldNotBeNil)
+		gStatus, ok = status.FromError(err)
+		test.That(t, ok, test.ShouldBeTrue)
+		test.That(t, gStatus.Code(), test.ShouldEqual, codes.Unauthenticated)
+		test.That(t, conn.Close(), test.ShouldBeNil)
+
 		conn, err = Dial(
 			context.Background(),
 			rpcServer.InstanceNames()[0],

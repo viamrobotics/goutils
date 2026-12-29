@@ -234,7 +234,25 @@ func TestReportConnectionMetadataOncePerDial(t *testing.T) {
 	case <-time.After(2 * time.Second):
 	}
 
+	// Dial again with reporting disabled; nothing should arrive on reportCh.
+	ch2, dialErr2 := DialWebRTC(
+		context.Background(),
+		grpcListener.Addr().String(),
+		host,
+		logger,
+		WithWebRTCOptions(DialWebRTCOptions{SignalingInsecure: true}),
+		WithDialMulticastDNSOptions(DialMulticastDNSOptions{Disable: true}),
+		WithDisableDialReport(),
+	)
+	test.That(t, dialErr2, test.ShouldBeNil)
+	select {
+	case extra := <-reportCh:
+		t.Fatalf("expected no report with WithDisableDialReport, got: %+v", extra)
+	case <-time.After(2 * time.Second):
+	}
+
 	test.That(t, ch.Close(), test.ShouldBeNil)
+	test.That(t, ch2.Close(), test.ShouldBeNil)
 	answerer.Stop()
 	grpcServer.Stop()
 	webrtcServer.Stop()
