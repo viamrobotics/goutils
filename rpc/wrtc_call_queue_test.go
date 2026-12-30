@@ -10,6 +10,8 @@ import (
 	"github.com/viamrobotics/webrtc/v3"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.viam.com/test"
+
+	"go.viam.com/utils/testutils"
 )
 
 func testWebRTCCallQueue(t *testing.T, setupQueues func(t *testing.T) (WebRTCCallQueue, WebRTCCallQueue, func())) {
@@ -340,7 +342,15 @@ func isInMemoryQueue(queue WebRTCCallQueue) bool {
 // waitForAnswererOnline waits until an answerer is online for the given hosts if the queue supports it.
 func waitForAnswererOnline(ctx context.Context, t *testing.T, hosts []string, queue WebRTCCallQueue) {
 	t.Helper()
-	if waiter, ok := queue.(*mongoDBWebRTCCallQueue); ok {
-		test.That(t, waiter.waitForAnswererOnline(ctx, hosts), test.ShouldBeNil)
+	switch queue := queue.(type) {
+	case *mongoDBWebRTCCallQueue:
+		test.That(t, queue.waitForAnswererOnline(ctx, hosts), test.ShouldBeNil)
+	case *PeerWebRTCCallQueue:
+		testutils.WaitForAssertion(t, func(tb testing.TB) {
+			tb.Helper()
+			for _, host := range hosts {
+				test.That(tb, queue.hostLoad(host).answerers(), test.ShouldBeGreaterThan, 0)
+			}
+		})
 	}
 }

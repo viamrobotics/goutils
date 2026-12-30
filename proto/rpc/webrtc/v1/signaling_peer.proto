@@ -1,0 +1,77 @@
+syntax = "proto3";
+option go_package = "go.viam.com/utils/proto/rpc/webrtc/v1";
+
+package proto.rpc.webrtc.v1;
+
+import "google/rpc/status.proto";
+import "proto/rpc/webrtc/v1/signaling.proto";
+
+// A SignalingPeerService lets signaling server instances relay call offers to
+// the instance whose in-memory call queue holds the answerer for a host. It is
+// only meant to be reachable by other instances of the same deployment; it
+// performs no authentication and trusts the caller identity it is handed.
+service SignalingPeerService {
+	// HostPresence reports how many answerers this instance holds for a host.
+	rpc HostPresence(HostPresenceRequest) returns (HostPresenceResponse);
+
+	// SendOfferInit places an offer on this instance's call queue. The first
+	// response carries the UUID of the offer; the rest carry the answerer's
+	// SDP and candidates. The stream ends when the answerer is done.
+	rpc SendOfferInit(SendOfferInitRequest) returns (stream SendOfferInitResponse);
+
+	// SendOfferUpdate updates an offer previously placed on this instance.
+	// A NOT_FOUND status means the offer is no longer active.
+	rpc SendOfferUpdate(SendOfferUpdateRequest) returns (SendOfferUpdateResponse);
+}
+
+message HostPresenceRequest {
+	string host = 1;
+}
+
+message HostPresenceResponse {
+	// waiting is the number of answerers waiting for an offer.
+	uint32 waiting = 1;
+	// exchanging is the number of answerers in the middle of a call exchange.
+	uint32 exchanging = 2;
+}
+
+message SendOfferInitRequest {
+	string host = 1;
+	string sdp = 2;
+	bool disable_trickle = 3;
+	string caller_auth_entity = 4;
+	map<string, string> caller_auth_metadata = 5;
+	bool must_auth_caller = 6;
+	// caller_sdk_type and caller_organization_id label the metrics the instance
+	// holding the offer records for it.
+	string caller_sdk_type = 7;
+	string caller_organization_id = 8;
+}
+
+message SendOfferInitResponse {
+	oneof stage {
+		string uuid = 1;
+		AnswerInit init = 2;
+		ICECandidate candidate = 3;
+		google.rpc.Status error = 4;
+	}
+}
+
+// AnswerInit is the answerer's first response to an offer.
+message AnswerInit {
+	string sdp = 1;
+	bool can_auth_callers = 2;
+}
+
+message SendOfferUpdateRequest {
+	string host = 1;
+	// uuid is the offer's UUID as known to the instance that holds it.
+	string uuid = 2;
+	oneof update {
+		ICECandidate candidate = 3;
+		bool done = 4;
+		google.rpc.Status error = 5;
+	}
+}
+
+message SendOfferUpdateResponse {}
