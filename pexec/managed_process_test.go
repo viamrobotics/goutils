@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -254,6 +255,33 @@ func TestManagedProcessStart(t *testing.T) {
 			detectedUID, _ := exec.Command("ps", "--no-headers", "-o", "uid", "-p", strconv.Itoa(proc.(*managedProcess).cmd.Process.Pid)).Output()
 			test.That(t, asUser.Uid, test.ShouldEqual, strings.Trim(string(detectedUID), " \n\r"))
 			test.That(t, proc.Stop(), test.ShouldBeNil)
+		})
+		t.Run("run as user keeps supplementary groups", func(t *testing.T) {
+			if curUser, _ := user.Current(); curUser.Username != "root" {
+				t.Skipf("skipping run-as-user because setuid required elevated privileges")
+				return
+			}
+			asUser, err := subprocUser()
+			test.That(t, err, test.ShouldBeNil)
+			expected, err := asUser.GroupIds()
+			test.That(t, err, test.ShouldBeNil)
+
+			var output bytes.Buffer
+			proc := NewManagedProcess(ProcessConfig{
+				ID:        "4",
+				Name:      "id",
+				Args:      []string{"-G"},
+				Username:  asUser.Username,
+				OneShot:   true,
+				Log:       true,
+				LogWriter: &output,
+			}, golog.NewTestLogger(t))
+			test.That(t, proc.Start(context.Background()), test.ShouldBeNil)
+
+			detected := strings.Fields(output.String())
+			sort.Strings(detected)
+			sort.Strings(expected)
+			test.That(t, detected, test.ShouldResemble, expected)
 		})
 	})
 }
