@@ -260,6 +260,24 @@ func TestDialAllowInsecure(t *testing.T) {
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, conn.Close(), test.ShouldBeNil)
 
+	// Static and static external auth material prevent insecure downgrade.
+	_, err = Dial(
+		context.Background(),
+		httpListener.Addr().String(),
+		logger,
+		WithAllowInsecureDowngrade(),
+		WithStaticAuthenticationMaterial("static-token"),
+	)
+	test.That(t, err, test.ShouldEqual, ErrInsecureWithCredentials)
+	_, err = Dial(
+		context.Background(),
+		httpListener.Addr().String(),
+		logger,
+		WithAllowInsecureDowngrade(),
+		WithStaticExternalAuthenticationMaterial("static-external-token"),
+	)
+	test.That(t, err, test.ShouldEqual, ErrInsecureWithCredentials)
+
 	test.That(t, rpcServer.Stop(), test.ShouldBeNil)
 	err = <-errChan
 	test.That(t, err, test.ShouldBeNil)

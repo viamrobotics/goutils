@@ -63,6 +63,8 @@ type dialOptions struct {
 
 	disableDirect bool
 
+	disableDialReport bool
+
 	// stats monitoring on the connections.
 	statsHandler stats.Handler
 
@@ -203,6 +205,13 @@ func WithStaticExternalAuthenticationMaterial(authMaterial string) DialOption {
 		o.authEntity = ""
 		o.creds = Credentials{}
 		o.externalAuthMaterial = authMaterial
+	})
+}
+
+// WithDisableDialReport disables sending a dial report to app.viam.com after the dial completes.
+func WithDisableDialReport() DialOption {
+	return newFuncDialOption(func(o *dialOptions) {
+		o.disableDialReport = true
 	})
 }
 

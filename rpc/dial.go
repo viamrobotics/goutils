@@ -83,7 +83,7 @@ func dialInner(
 	)
 
 	defer func() {
-		if dialReportingEnabled() {
+		if dialReportingEnabled() && !dOpts.disableDialReport {
 			go sendDialReport(ctx, address, logger, report, err)
 		}
 	}()
@@ -459,6 +459,7 @@ func dialMulticastDNS(
 	if dOpts.mdnsOptions.RemoveAuthCredentials {
 		dOpts.creds = Credentials{}
 		dOpts.authEntity = ""
+		dOpts.authMaterial = ""
 		dOpts.externalAuthToEntity = ""
 		dOpts.externalAuthMaterial = ""
 	}

@@ -421,11 +421,12 @@ func dialDirectGRPC(ctx context.Context, address string, dOpts dialOptions, logg
 				case err == nil:
 					utils.UncheckedError(conn.Close())
 				case strings.Contains(err.Error(), "tls: first record does not look like a TLS handshake"):
-					hasLocalCreds := dOpts.creds.Type != "" && dOpts.externalAuthAddr == ""
-					if dOpts.creds.Type == "" || !hasLocalCreds || dOpts.allowInsecureWithCredsDowngrade {
+					hasLocalCreds := (dOpts.creds.Type != "" && dOpts.externalAuthAddr == "") ||
+						dOpts.authMaterial != "" || dOpts.externalAuthMaterial != ""
+					if !hasLocalCreds || dOpts.allowInsecureWithCredsDowngrade {
 						logger.Warnw("downgrading from TLS to plaintext", "address", address, "with_credentials", hasLocalCreds)
 						downgrade = true
-					} else if hasLocalCreds {
+					} else {
 						return nil, false, ErrInsecureWithCredentials
 					}
 				case strings.Contains(err.Error(), "i/o timeout"):
