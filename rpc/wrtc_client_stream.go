@@ -361,22 +361,7 @@ func (s *webrtcClientStream) processMessage(msg *webrtcpb.ResponseMessage) {
 	if !eop {
 		return
 	}
-	s.webrtcBaseStream.mu.Lock()
-	if s.webrtcBaseStream.recvClosed.Load() {
-		s.webrtcBaseStream.mu.Unlock()
-		return
-	}
-	msgCh := s.webrtcBaseStream.msgCh
-	s.webrtcBaseStream.activeSenders.Add(1)
-	s.webrtcBaseStream.mu.Unlock()
-
-	func() {
-		defer s.webrtcBaseStream.activeSenders.Done()
-		select {
-		case msgCh <- data:
-		case <-s.ctx.Done():
-		}
-	}()
+	s.webrtcBaseStream.deliver(data)
 }
 
 func (s *webrtcClientStream) processTrailers(trailers *webrtcpb.ResponseTrailers) {

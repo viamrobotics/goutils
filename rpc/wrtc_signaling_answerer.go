@@ -213,6 +213,7 @@ func (ans *webrtcSignalingAnswerer) startAnswerer() {
 			client, err = newAnswer()
 			if err != nil {
 				if isNetworkError(err) {
+					logErr := true
 					{
 						// Reduce log spam: Check connectivity state. If we may be offline, start collecting errors
 						// and emit newly seen ones at most once. Do this until we're able to successfully create an answer client again
@@ -222,12 +223,15 @@ func (ans *webrtcSignalingAnswerer) startAnswerer() {
 						if csOk && (cs == connectivity.TransientFailure || cs == connectivity.Connecting) {
 							errKey := err.Error()
 							if _, ok := errsSinceLastOnline[errKey]; ok {
-								continue
+								logErr = false
+							} else {
+								errsSinceLastOnline[errKey] = struct{}{}
 							}
-							errsSinceLastOnline[errKey] = struct{}{}
 						}
 					}
-					ans.logger.Infow("failed to communicate with signaling server", "error", err)
+					if logErr {
+						ans.logger.Infow("failed to communicate with signaling server", "error", err)
+					}
 				}
 				utils.SelectContextOrWait(ctx, answererReconnectWait)
 				continue
