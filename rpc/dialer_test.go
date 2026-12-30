@@ -2,8 +2,10 @@ package rpc
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/edaniels/golog"
 	"github.com/viamrobotics/webrtc/v3"
@@ -205,6 +207,45 @@ func TestReffedConn(t *testing.T) {
 	test.That(t, tracking.closeCalled, test.ShouldEqual, 1)
 	test.That(t, conn2.Close(), test.ShouldBeNil)
 	test.That(t, tracking.closeCalled, test.ShouldEqual, 1)
+}
+
+func TestDialExternalAuthNoInsecureDowngradeWithCredentials(t *testing.T) {
+	logger := golog.NewTestLogger(t)
+	rpcServer, err := NewServer(
+		logger,
+		WithAuthHandler(CredentialsTypeAPIKey, MakeSimpleAuthHandler([]string{"foo"}, "bar")),
+	)
+	test.That(t, err, test.ShouldBeNil)
+
+	plaintextListener, err := net.Listen("tcp", "localhost:0")
+	test.That(t, err, test.ShouldBeNil)
+
+	errChan := make(chan error)
+	go func() {
+		errChan <- rpcServer.Serve(plaintextListener)
+	}()
+
+	creds := WithEntityCredentials("foo", Credentials{Type: CredentialsTypeAPIKey, Payload: "bar"})
+	externalAuth := WithExternalAuth(plaintextListener.Addr().String(), "someone")
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err = Dial(ctx, plaintextListener.Addr().String(), logger, WithAllowInsecureDowngrade(), creds, externalAuth)
+	test.That(t, errors.Is(err, context.DeadlineExceeded), test.ShouldBeTrue)
+
+	conn, err := Dial(
+		context.Background(),
+		plaintextListener.Addr().String(),
+		logger,
+		WithAllowInsecureWithCredentialsDowngrade(),
+		creds,
+		externalAuth,
+	)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, conn.Close(), test.ShouldBeNil)
+
+	test.That(t, rpcServer.Stop(), test.ShouldBeNil)
+	test.That(t, <-errChan, test.ShouldBeNil)
 }
 
 func TestDialAllowInsecure(t *testing.T) {

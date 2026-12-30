@@ -568,6 +568,7 @@ func dialExternalAuthEntity(ctx context.Context, logger utils.ZapCompatibleLogge
 	dOpts.externalAuthAddr = ""
 
 	dOpts.insecure = dOpts.externalAuthInsecure
+	dOpts.allowInsecureDowngrade = false
 	dOpts.externalAuthMaterial = ""
 	dOpts.creds = Credentials{}
 	dOpts.authEntity = ""
