@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -200,18 +201,7 @@ func TestManagedProcessStart(t *testing.T) {
 			// so the short-lived "echo hello" process starts despite the canceled
 			// context. By the time Stop runs, that process may or may not have
 			// already exited, so Stop's result is timing dependent.
-			stopErr := proc.Stop()
-			if runtime.GOOS == "windows" {
-				// On windows, if the process already exited we return a process not
-				// found error; if it was still running we terminate it and return
-				// nil. Both outcomes are valid, but any other error is unexpected.
-				if stopErr != nil {
-					var processNotExistsErr *ProcessNotExistsError
-					test.That(t, errors.As(stopErr, &processNotExistsErr), test.ShouldBeTrue)
-				}
-			} else {
-				test.That(t, stopErr, test.ShouldBeNil)
-			}
+			test.That(t, proc.Stop(), test.ShouldBeNil)
 		})
 		t.Run("starting with a normal context should run until stop", func(t *testing.T) {
 			logger := golog.NewTestLogger(t)
@@ -265,6 +255,33 @@ func TestManagedProcessStart(t *testing.T) {
 			detectedUID, _ := exec.Command("ps", "--no-headers", "-o", "uid", "-p", strconv.Itoa(proc.(*managedProcess).cmd.Process.Pid)).Output()
 			test.That(t, asUser.Uid, test.ShouldEqual, strings.Trim(string(detectedUID), " \n\r"))
 			test.That(t, proc.Stop(), test.ShouldBeNil)
+		})
+		t.Run("run as user keeps supplementary groups", func(t *testing.T) {
+			if curUser, _ := user.Current(); curUser.Username != "root" {
+				t.Skipf("skipping run-as-user because setuid required elevated privileges")
+				return
+			}
+			asUser, err := subprocUser()
+			test.That(t, err, test.ShouldBeNil)
+			expected, err := asUser.GroupIds()
+			test.That(t, err, test.ShouldBeNil)
+
+			var output bytes.Buffer
+			proc := NewManagedProcess(ProcessConfig{
+				ID:        "4",
+				Name:      "id",
+				Args:      []string{"-G"},
+				Username:  asUser.Username,
+				OneShot:   true,
+				Log:       true,
+				LogWriter: &output,
+			}, golog.NewTestLogger(t))
+			test.That(t, proc.Start(context.Background()), test.ShouldBeNil)
+
+			detected := strings.Fields(output.String())
+			sort.Strings(detected)
+			sort.Strings(expected)
+			test.That(t, detected, test.ShouldResemble, expected)
 		})
 	})
 }
@@ -361,13 +378,7 @@ func TestManagedProcessStop(t *testing.T) {
 		}, logger)
 		test.That(t, proc.Start(context.Background()), test.ShouldBeNil)
 		<-oueRunning
-		if runtime.GOOS == "windows" {
-			// on windows, we return a process not found error here
-			var processNotExistsErr *ProcessNotExistsError
-			test.That(t, errors.As(proc.Stop(), &processNotExistsErr), test.ShouldBeTrue)
-		} else {
-			test.That(t, proc.Stop(), test.ShouldBeNil)
-		}
+		test.That(t, proc.Stop(), test.ShouldBeNil)
 		test.That(t, proc.Start(context.Background()), test.ShouldEqual, errAlreadyStopped)
 		close(blockOue)
 		proc.(*managedProcess).wg.Wait()
@@ -729,13 +740,7 @@ func TestManagedProcessEnvironmentVariables(t *testing.T) {
 		output, err := bufferedLogReader.ReadString('\n')
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, output, test.ShouldEqual, "/opt/viam\n")
-		if runtime.GOOS == "windows" {
-			// on windows, we return a process not found error here
-			var processNotExistsErr *ProcessNotExistsError
-			test.That(t, errors.As(proc.Stop(), &processNotExistsErr), test.ShouldBeTrue)
-		} else {
-			test.That(t, proc.Stop(), test.ShouldBeNil)
-		}
+		test.That(t, proc.Stop(), test.ShouldBeNil)
 	})
 
 	t.Run("overwrite an environment variable", func(t *testing.T) {
@@ -794,13 +799,7 @@ func TestManagedProcessLogWriter(t *testing.T) {
 			test.That(t, err, test.ShouldBeNil)
 			test.That(t, line, test.ShouldEqual, "hello\n")
 		}
-		if runtime.GOOS == "windows" {
-			// on windows, we return a process not found error here
-			var processNotExistsErr *ProcessNotExistsError
-			test.That(t, errors.As(proc.Stop(), &processNotExistsErr), test.ShouldBeTrue)
-		} else {
-			test.That(t, proc.Stop(), test.ShouldBeNil)
-		}
+		test.That(t, proc.Stop(), test.ShouldBeNil)
 	})
 }
 

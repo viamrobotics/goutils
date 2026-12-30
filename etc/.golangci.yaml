@@ -67,6 +67,9 @@ linters:
   settings:
     errcheck:
       check-blank: true
+    gomoddirectives:
+      replace-allow-list:
+        - github.com/pion/stun
     gosec:
       excludes:
         - G601
