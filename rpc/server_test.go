@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -563,4 +564,132 @@ func TestServerMulticastDNSRegistrations(t *testing.T) {
 		test.That(t, mdnsServers[0].NumServices(), test.ShouldEqual, 2)
 		test.That(t, rpcServer.Stop(), test.ShouldBeNil)
 	})
+}
+
+func TestIsLoopbackOrigin(t *testing.T) {
+	for origin, expected := range map[string]bool{
+		"http://localhost":            true,
+		"http://localhost:5173":       true,
+		"https://LOCALHOST:8443":      true,
+		"http://127.0.0.1:8080":       true,
+		"http://127.1.2.3":            true,
+		"http://[::1]:8080":           true,
+		"http://localhost.evil.com":   false,
+		"http://evil.com":             false,
+		"https://app.viam.com":        false,
+		"http://192.168.1.10:8080":    false,
+		"http://evil.com@localhost":   false,
+		"http://localhost@evil.com":   false,
+		"file://localhost":            false,
+		"chrome-extension://abcdefgh": false,
+		"localhost:8080":              false,
+		"null":                        false,
+		"":                            false,
+		"http://%zz":                  false,
+	} {
+		t.Run(origin, func(t *testing.T) {
+			test.That(t, IsLoopbackOrigin(origin), test.ShouldEqual, expected)
+		})
+	}
+}
+
+func TestServerGRPCWebOrigin(t *testing.T) {
+	const (
+		foreignOrigin  = "https://evil.example"
+		loopbackOrigin = "http://localhost:5173"
+	)
+	onlyForeign := WithGRPCWebOriginFunc(func(origin string) bool { return origin == foreignOrigin })
+	authHandler := WithAuthHandler("fake", AuthHandlerFunc(func(ctx context.Context, entity, payload string) (map[string]string, error) {
+		return map[string]string{}, nil
+	}))
+
+	for _, tc := range []struct {
+		name string
+		opts []ServerOption
+		// origin -> whether the request is let through to the gRPC-Web handler.
+		expected map[string]bool
+	}{
+		{
+			name:     "unauthenticated defaults to loopback origins",
+			opts:     []ServerOption{WithUnauthenticated()},
+			expected: map[string]bool{"": true, loopbackOrigin: true, foreignOrigin: false, "null": false},
+		},
+		{
+			name:     "authenticated defaults to any origin",
+			opts:     []ServerOption{authHandler},
+			expected: map[string]bool{"": true, loopbackOrigin: true, foreignOrigin: true},
+		},
+		{
+			name:     "unauthenticated with origin func",
+			opts:     []ServerOption{WithUnauthenticated(), onlyForeign},
+			expected: map[string]bool{"": true, loopbackOrigin: false, foreignOrigin: true},
+		},
+		{
+			name:     "authenticated with origin func",
+			opts:     []ServerOption{authHandler, onlyForeign},
+			expected: map[string]bool{"": true, loopbackOrigin: false, foreignOrigin: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := golog.NewTestLogger(t)
+			rpcServer, err := NewServer(logger, tc.opts...)
+			test.That(t, err, test.ShouldBeNil)
+			defer func() {
+				test.That(t, rpcServer.Stop(), test.ShouldBeNil)
+			}()
+			test.That(t, rpcServer.RegisterServiceServer(
+				context.Background(),
+				&pb.EchoService_ServiceDesc,
+				&echoserver.Server{},
+				pb.RegisterEchoServiceHandlerFromEndpoint,
+			), test.ShouldBeNil)
+
+			for handlerName, handler := range map[string]http.Handler{
+				"GRPCHandler": rpcServer.GRPCHandler(),
+				"ServeHTTP":   rpcServer,
+			} {
+				t.Run(handlerName, func(t *testing.T) {
+					httpServer := httptest.NewServer(handler)
+					defer httpServer.Close()
+					httpURL := httpServer.URL + "/proto.rpc.examples.echo.v1.EchoService/Echo"
+
+					for origin, allowed := range tc.expected {
+						req, err := http.NewRequest(http.MethodPost, httpURL, strings.NewReader(`AAAAAAYKBGhleSE=`))
+						test.That(t, err, test.ShouldBeNil)
+						req.Header.Add("content-type", "application/grpc-web-text")
+						if origin != "" {
+							req.Header.Add("origin", origin)
+						}
+						resp, err := httpServer.Client().Do(req)
+						test.That(t, err, test.ShouldBeNil)
+						test.That(t, resp.Body.Close(), test.ShouldBeNil)
+
+						expectedStatus, expectedAllowOrigin := http.StatusForbidden, ""
+						if allowed {
+							expectedStatus, expectedAllowOrigin = http.StatusOK, origin
+						}
+						test.That(t, resp.StatusCode, test.ShouldEqual, expectedStatus)
+						test.That(t, resp.Header.Get("Access-Control-Allow-Origin"), test.ShouldEqual, expectedAllowOrigin)
+
+						if origin == "" {
+							continue
+						}
+						// The preflight a browser sends ahead of the request above.
+						req, err = http.NewRequest(http.MethodOptions, httpURL, nil)
+						test.That(t, err, test.ShouldBeNil)
+						req.Header.Add("origin", origin)
+						req.Header.Add("access-control-request-method", http.MethodPost)
+						req.Header.Add("access-control-request-headers", "content-type,x-grpc-web")
+						resp, err = httpServer.Client().Do(req)
+						test.That(t, err, test.ShouldBeNil)
+						test.That(t, resp.Body.Close(), test.ShouldBeNil)
+						test.That(t, resp.Header.Get("Access-Control-Allow-Origin"), test.ShouldEqual, expectedAllowOrigin)
+					}
+				})
+			}
+		})
+	}
+
+	_, err := NewServer(golog.NewTestLogger(t), WithGRPCWebOriginFunc(nil))
+	test.That(t, err, test.ShouldNotBeNil)
 }

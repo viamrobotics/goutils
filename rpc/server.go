@@ -112,6 +112,7 @@ type simpleServer struct {
 	grpcListener            net.Listener
 	grpcServer              *grpc.Server
 	grpcWebServer           *grpcweb.WrappedGrpcServer
+	grpcWebOriginFunc       func(origin string) bool
 	grpcGatewayHandler      *runtime.ServeMux
 	httpServer              *http.Server
 	instanceNames           []string
@@ -420,12 +421,19 @@ func NewServer(logger utils.ZapCompatibleLogger, opts ...ServerOption) (Server, 
 		serverOpts...,
 	)
 	reflection.Register(grpcServer)
-	grpcWebServer := grpcweb.WrapServer(grpcServer, grpcweb.WithOriginFunc(func(origin string) bool {
-		return true
-	}))
+	grpcWebOriginFunc := sOpts.grpcWebOriginFunc
+	if grpcWebOriginFunc == nil {
+		if sOpts.unauthenticated {
+			grpcWebOriginFunc = IsLoopbackOrigin
+		} else {
+			grpcWebOriginFunc = allowAnyOrigin
+		}
+	}
+	grpcWebServer := grpcweb.WrapServer(grpcServer, grpcweb.WithOriginFunc(grpcWebOriginFunc))
 
 	server.grpcServer = grpcServer
 	server.grpcWebServer = grpcWebServer
+	server.grpcWebOriginFunc = grpcWebOriginFunc
 
 	if !sOpts.unauthenticated {
 		if err := server.RegisterServiceServer(
@@ -736,6 +744,10 @@ func (ss *simpleServer) GRPCHandler() http.Handler {
 		case requestTypeGRPC:
 			ss.grpcServer.ServeHTTP(w, withRequestTransport(r, RequestTransportGRPC))
 		case requestTypeGRPCWeb:
+			if !ss.grpcWebOriginAllowed(r) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			ss.grpcWebServer.ServeHTTP(w, withRequestTransport(r, RequestTransportGRPCWeb))
 		case requestTypeNone:
 			fallthrough
@@ -760,6 +772,10 @@ func (ss *simpleServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ss.grpcServer.ServeHTTP(w, withRequestTransport(r, RequestTransportGRPC))
 		ss.counters.TCPGrpcRequestsCompleted.Add(1)
 	case requestTypeGRPCWeb:
+		if !ss.grpcWebOriginAllowed(r) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		ss.counters.TCPGrpcWebRequestsStarted.Add(1)
 		ss.grpcWebServer.ServeHTTP(w, withRequestTransport(r, RequestTransportGRPCWeb))
 		ss.counters.TCPGrpcWebRequestsCompleted.Add(1)
