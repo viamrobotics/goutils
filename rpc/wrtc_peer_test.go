@@ -1,10 +1,13 @@
 package rpc
 
 import (
+	"fmt"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/edaniels/golog"
+	"github.com/pion/turn/v2"
 	"github.com/viamrobotics/webrtc/v3"
 	"github.com/viamrobotics/webrtc/v3/pkg/media"
 	"go.uber.org/atomic"
@@ -176,4 +179,72 @@ func TestRenegotiationBeforeNegotiationChannelOpens(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	test.That(t, onTrack.Load(), test.ShouldBeTrue)
+}
+
+// A TURN server reached over TCP must still allocate a UDP relay address. The fork's RFC 6062 TCP
+// relay candidates cannot be reached by peers that gather and dial only UDP candidates.
+func TestTURNOverTCPUsesUDPRelay(t *testing.T) {
+	logger := golog.NewTestLogger(t)
+
+	const (
+		realm    = "viam.test"
+		username = "user"
+		password = "pass"
+	)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	test.That(t, err, test.ShouldBeNil)
+	server, err := turn.NewServer(turn.ServerConfig{
+		Realm: realm,
+		AuthHandler: func(user, realm string, _ net.Addr) ([]byte, bool) {
+			return turn.GenerateAuthKey(user, realm, password), user == username
+		},
+		ListenerConfigs: []turn.ListenerConfig{{
+			Listener: listener,
+			RelayAddressGenerator: &turn.RelayAddressGeneratorStatic{
+				RelayAddress: net.ParseIP("127.0.0.1"),
+				Address:      "127.0.0.1",
+			},
+		}},
+	})
+	test.That(t, err, test.ShouldBeNil)
+	defer func() { test.That(t, server.Close(), test.ShouldBeNil) }()
+
+	api, err := newWebRTCAPI(logger)
+	test.That(t, err, test.ShouldBeNil)
+
+	client, err := api.NewPeerConnection(webrtc.Configuration{})
+	test.That(t, err, test.ShouldBeNil)
+	defer func() { test.That(t, client.GracefulClose(), test.ShouldBeNil) }()
+
+	machine, err := api.NewPeerConnection(webrtc.Configuration{
+		ICEServers: []webrtc.ICEServer{{
+			URLs:       []string{fmt.Sprintf("turn:%s?transport=tcp", listener.Addr())},
+			Username:   username,
+			Credential: password,
+		}},
+		ICETransportPolicy: webrtc.ICETransportPolicyRelay,
+	})
+	test.That(t, err, test.ShouldBeNil)
+	defer func() { test.That(t, machine.GracefulClose(), test.ShouldBeNil) }()
+
+	var relayProtocols []webrtc.ICEProtocol
+	machine.OnICECandidate(func(candidate *webrtc.ICECandidate) {
+		if candidate != nil && candidate.Typ == webrtc.ICECandidateTypeRelay {
+			relayProtocols = append(relayProtocols, candidate.Protocol)
+		}
+	})
+
+	opened := make(chan struct{})
+	channel, err := client.CreateDataChannel("test", nil)
+	test.That(t, err, test.ShouldBeNil)
+	channel.OnOpen(func() { close(opened) })
+
+	signalPair(t, client, machine)
+	test.That(t, relayProtocols, test.ShouldResemble, []webrtc.ICEProtocol{webrtc.ICEProtocolUDP})
+
+	select {
+	case <-opened:
+	case <-time.After(20 * time.Second):
+		t.Fatal("peers did not connect through the TURN server")
+	}
 }
