@@ -199,6 +199,13 @@ func (s *webrtcServerStream) SendMsg(m interface{}) (err error) {
 	}
 
 	for len(data) != 0 {
+		// A large message is many packets. Stop once the stream is closed for sending (the
+		// client reset it, for example) rather than writing the rest to a client that has gone.
+		// The reset is also waiting on our read lock to finish closing the stream, and it waits
+		// on the data channel's single reader, so every later request would wait with it.
+		if s.sendClosed.Load() {
+			return io.ErrClosedPipe
+		}
 		amountToSend := maxResponseMessagePacketDataSize
 		if len(data) < amountToSend {
 			amountToSend = len(data)

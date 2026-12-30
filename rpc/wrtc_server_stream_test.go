@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -118,6 +119,81 @@ func TestWebRTCServerStreamHandlerReturnsWhileClientSends(t *testing.T) {
 
 	// A unary call on the same connection must still be served.
 	unaryCtx, unaryCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer unaryCancel()
+	resp, err := client.Echo(unaryCtx, &echopb.EchoRequest{Message: "still alive"})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, resp.GetMessage(), test.ShouldEqual, "still alive")
+}
+
+// largeReplyEchoServer's EchoMultiple sends one large message and reports what Send returned.
+type largeReplyEchoServer struct {
+	echopb.UnimplementedEchoServiceServer
+	reply   string
+	sending chan struct{}
+	sendErr chan error
+}
+
+func (srv *largeReplyEchoServer) Echo(_ context.Context, req *echopb.EchoRequest) (*echopb.EchoResponse, error) {
+	return &echopb.EchoResponse{Message: req.GetMessage()}, nil
+}
+
+func (srv *largeReplyEchoServer) EchoMultiple(_ *echopb.EchoMultipleRequest, server echopb.EchoService_EchoMultipleServer) error {
+	close(srv.sending)
+	err := server.Send(&echopb.EchoMultipleResponse{Message: srv.reply})
+	srv.sendErr <- err
+	return err
+}
+
+// A client that resets a stream while the server is part way through a large message used to
+// be sent the rest of it anyway, holding up every later request on the connection until it was
+// all written.
+func TestWebRTCServerStreamResetStopsLargeSend(t *testing.T) {
+	testutils.SkipUnlessInternet(t)
+	logger := golog.NewTestLogger(t)
+	pc1, pc2, dc1, dc2 := setupWebRTCPeers(t)
+	defer utils.UncheckedErrorFunc(pc1.GracefulClose)
+	defer utils.UncheckedErrorFunc(pc2.GracefulClose)
+
+	clientCh := newWebRTCClientChannel(pc1, dc1, nil, utils.Sublogger(logger, "client"), nil, nil)
+	defer func() {
+		test.That(t, clientCh.Close(), test.ShouldBeNil)
+	}()
+
+	server := newWebRTCServer(logger)
+	defer server.Stop()
+	echoServer := &largeReplyEchoServer{
+		// Hundreds of packets, so the reset arrives long before the last one is written.
+		reply:   strings.Repeat("a", MaxMessageSize-1024),
+		sending: make(chan struct{}),
+		sendErr: make(chan error, 1),
+	}
+	server.RegisterService(&echopb.EchoService_ServiceDesc, echoServer)
+
+	serverCh := newWebRTCServerChannel(server, pc2, dc2, []string{"one", "two"}, "", nil, false, logger)
+	defer serverCh.Close()
+
+	<-clientCh.Ready()
+	<-serverCh.Ready()
+
+	client := echopb.NewEchoServiceClient(clientCh)
+
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+	_, err := client.EchoMultiple(streamCtx, &echopb.EchoMultipleRequest{Message: "large"})
+	test.That(t, err, test.ShouldBeNil)
+
+	<-echoServer.sending
+	streamCancel()
+
+	select {
+	case sendErr := <-echoServer.sendErr:
+		test.That(t, sendErr, test.ShouldNotBeNil)
+	case <-time.After(30 * time.Second):
+		t.Fatal("timed out waiting for the handler's Send to return")
+	}
+
+	// A unary call on the same connection must still be served.
+	unaryCtx, unaryCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer unaryCancel()
 	resp, err := client.Echo(unaryCtx, &echopb.EchoRequest{Message: "still alive"})
 	test.That(t, err, test.ShouldBeNil)
