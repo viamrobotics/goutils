@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -282,4 +283,45 @@ func removeOperatorDocument(t *testing.T, client *mongo.Client, operatorID strin
 	_, err := client.Database(mongodbWebRTCCallQueueDBName).Collection(mongodbWebRTCCallQueueOperatorsCollName).DeleteOne(context.Background(),
 		bson.M{"_id": operatorID})
 	test.That(t, err, test.ShouldBeNil)
+}
+
+func TestMongoDBNewCallEventHandlerSendLogsNoPrivateCallData(t *testing.T) {
+	event := mongodbCallEvent{Call: mongodbWebRTCCall{
+		ID:                 "call-id",
+		Host:               "some-host",
+		CallerSDP:          "private-caller-sdp",
+		CallerAuthEntity:   "private-entity",
+		CallerAuthMetadata: map[string]string{"email": "private-email"},
+		CallerCandidates:   []mongodbICECandidate{{Candidate: "private-caller-candidate"}},
+		AnswererSDP:        "private-answerer-sdp",
+		AnswererCandidates: []mongodbICECandidate{{Candidate: "private-answerer-candidate"}},
+	}}
+
+	for _, tc := range []struct {
+		name             string
+		eventChanSize    int
+		expectedSent     bool
+		expectedMessages []string
+	}{
+		{"event sent", 1, true, []string{"returning from send"}},
+		{"event channel full", 0, false, []string{"Hit default select in send", "returning from send"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, logs := golog.NewObservedTestLogger(t)
+			handler := &mongodbNewCallEventHandler{eventChan: make(chan mongodbCallEvent, tc.eventChanSize)}
+
+			test.That(t, handler.Send(event, logger), test.ShouldEqual, tc.expectedSent)
+
+			entries := logs.All()
+			test.That(t, entries, test.ShouldHaveLength, len(tc.expectedMessages))
+			for i, entry := range entries {
+				test.That(t, entry.Message, test.ShouldEqual, tc.expectedMessages[i])
+				fields, err := json.Marshal(entry.ContextMap())
+				test.That(t, err, test.ShouldBeNil)
+				test.That(t, string(fields), test.ShouldContainSubstring, "call-id")
+				test.That(t, string(fields), test.ShouldContainSubstring, "some-host")
+				test.That(t, string(fields), test.ShouldNotContainSubstring, "private-")
+			}
+		})
+	}
 }
