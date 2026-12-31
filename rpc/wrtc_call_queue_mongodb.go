@@ -444,6 +444,14 @@ type mongodbNewCallEventHandler struct {
 }
 
 func (newCall *mongodbNewCallEventHandler) Send(event mongodbCallEvent, logger utils.ZapCompatibleLogger) bool {
+	// The call also holds the caller's identity and both sides' SDPs, which must stay out of logs.
+	callFields := []interface{}{
+		"id", event.Call.ID,
+		"host", event.Call.Host,
+		"caller_operator_id", event.Call.CallerOperatorID,
+		"organization_id", event.Call.OrganizationID,
+		"sdk_type", event.Call.SDKType,
+	}
 	var sent bool
 	newCall.receiveOnce.Do(func() {
 		// should always work
@@ -451,13 +459,10 @@ func (newCall *mongodbNewCallEventHandler) Send(event mongodbCallEvent, logger u
 		case newCall.eventChan <- event:
 			sent = true
 		default:
-			logger.Infow("Hit default select in send",
-				"Event", event.Call)
+			logger.Infow("Hit default select in send", callFields...)
 		}
 	})
-	logger.Infow("returning from send",
-		"Event", event.Call,
-		"Sent", sent)
+	logger.Infow("returning from send", append(callFields, "sent", sent)...)
 	return sent
 }
 
