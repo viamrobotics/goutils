@@ -192,6 +192,77 @@ func TestCachedDialerDeadlock(t *testing.T) {
 	test.That(t, err, test.ShouldBeNil)
 }
 
+func TestCachedDialerStaticAuthMaterial(t *testing.T) {
+	logger := golog.NewTestLogger(t)
+	rpcServer, err := NewServer(
+		logger,
+		WithAuthHandler(CredentialsTypeAPIKey, MakeSimpleAuthHandler([]string{"foo"}, "bar")),
+	)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, rpcServer.RegisterServiceServer(
+		context.Background(),
+		&pb.EchoService_ServiceDesc,
+		&echoserver.Server{},
+		pb.RegisterEchoServiceHandlerFromEndpoint,
+	), test.ShouldBeNil)
+
+	httpListener, err := net.Listen("tcp", "localhost:0")
+	test.That(t, err, test.ShouldBeNil)
+
+	errChan := make(chan error)
+	go func() {
+		errChan <- rpcServer.Serve(httpListener)
+	}()
+
+	echo := func(conn ClientConn) error {
+		_, err := pb.NewEchoServiceClient(conn).Echo(context.Background(), &pb.EchoRequest{Message: "hello"})
+		return err
+	}
+
+	var validToken string
+	conn, err := Dial(
+		context.Background(),
+		httpListener.Addr().String(),
+		logger,
+		WithInsecure(),
+		WithEntityCredentials("foo", Credentials{Type: CredentialsTypeAPIKey, Payload: "bar"}),
+		WithAccessTokenHandler(func(token string) { validToken = token }),
+	)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, echo(conn), test.ShouldBeNil)
+	test.That(t, conn.Close(), test.ShouldBeNil)
+
+	cachedDialer := NewCachedDialer()
+	ctx := ContextWithDialer(context.Background(), cachedDialer)
+
+	validConn, err := Dial(
+		ctx,
+		httpListener.Addr().String(),
+		logger,
+		WithInsecure(),
+		WithStaticAuthenticationMaterial(validToken),
+	)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, echo(validConn), test.ShouldBeNil)
+
+	invalidConn, err := Dial(
+		ctx,
+		httpListener.Addr().String(),
+		logger,
+		WithInsecure(),
+		WithStaticAuthenticationMaterial("not-"+validToken),
+	)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, status.Code(echo(invalidConn)), test.ShouldEqual, codes.Unauthenticated)
+
+	test.That(t, validConn.Close(), test.ShouldBeNil)
+	test.That(t, invalidConn.Close(), test.ShouldBeNil)
+	test.That(t, cachedDialer.Close(), test.ShouldBeNil)
+
+	test.That(t, rpcServer.Stop(), test.ShouldBeNil)
+	test.That(t, <-errChan, test.ShouldBeNil)
+}
+
 func TestReffedConn(t *testing.T) {
 	tracking := &closeReffedConn{}
 	wrapper := newRefCountedConnWrapper("proto", tracking, nil)

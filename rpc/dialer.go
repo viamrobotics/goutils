@@ -597,6 +597,9 @@ func (dOpts dialOptions) cacheKey() string {
 	if dOpts.creds.Payload != "" {
 		hasher.Write([]byte(dOpts.creds.Payload))
 	}
+	if dOpts.authMaterial != "" {
+		hasher.Write([]byte(dOpts.authMaterial))
+	}
 	if dOpts.externalAuthAddr != "" {
 		hasher.Write([]byte(dOpts.externalAuthAddr))
 	}
